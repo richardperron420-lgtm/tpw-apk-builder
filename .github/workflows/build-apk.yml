@@ -7,6 +7,7 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Clone tpw-port with submodules
         uses: actions/checkout@v4
@@ -20,392 +21,215 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install build dependencies
+      - name: Install Ninja
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build python3 python3-yaml zip unzip
+          sudo apt-get install -y ninja-build
 
-      - name: Build and Package Android APK
+      - name: Install Android NDK r28c, Platform 36, and Build Tools 36.0.0
         run: |
-          /usr/bin/python3 - <<'PYEOF'
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$HOME/.android"
+          touch "$HOME/.android/repositories.cfg"
+
+          sudo mkdir -p "$SDK/licenses" "$SDK/ndk" "$SDK/platforms" "$SDK/build-tools"
+          sudo chown -R "$(id -u):$(id -g)" \
+            "$SDK" "$SDK/licenses" "$SDK/ndk" "$SDK/platforms" "$SDK/build-tools"
+
+          SDKMANAGER=""
+          if [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          else
+            for candidate in "$SDK"/cmdline-tools/*/bin/sdkmanager; do
+              if [ -x "$candidate" ]; then
+                SDKMANAGER="$candidate"
+              fi
+            done
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: modern cmdline-tools sdkmanager not found in $SDK"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          PACKAGES=()
+          [ -f "$SDK/ndk/28.2.13676358/build/cmake/android.toolchain.cmake" ] || PACKAGES+=("ndk;28.2.13676358")
+          [ -f "$SDK/platforms/android-36/android.jar" ] || PACKAGES+=("platforms;android-36")
+          [ -x "$SDK/build-tools/36.0.0/apksigner" ] || PACKAGES+=("build-tools;36.0.0")
+
+          if [ "${#PACKAGES[@]}" -gt 0 ]; then
+            echo "Installing Android SDK packages: ${PACKAGES[*]}"
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$SDK" "${PACKAGES[@]}"
+            rc=${PIPESTATUS[1]}
+            set -o pipefail
+            if [ "$rc" -ne 0 ]; then
+              echo "ERROR: sdkmanager failed with exit code $rc"
+              exit "$rc"
+            fi
+          else
+            echo "All required Android SDK/NDK packages already installed."
+          fi
+
+          test -f "$SDK/ndk/28.2.13676358/build/cmake/android.toolchain.cmake"
+          test -f "$SDK/platforms/android-36/android.jar"
+          test -x "$SDK/build-tools/36.0.0/aapt2"
+          test -x "$SDK/build-tools/36.0.0/d8"
+          test -x "$SDK/build-tools/36.0.0/zipalign"
+          test -x "$SDK/build-tools/36.0.0/apksigner"
+
+      - name: Configure and Build tpw_launcher for ARM64
+        run: |
+          python3 - <<'PYEOF'
           import os
           import re
-          import shutil
+          import shlex
           import subprocess
-          import sys
-          import tempfile
-          import yaml
 
-          os.makedirs("debug-logs", exist_ok=True)
-          os.makedirs("out-apk", exist_ok=True)
-
-          for src in [
-              "launcher/android/README.md",
-              "launcher/android/package.py",
-              ".github/workflows/build.yml",
-              ".github/workflows/release.yml",
-              "Makefile",
-          ]:
-              if os.path.isfile(src):
-                  shutil.copy2(src, os.path.join("debug-logs", src.replace("/", "_")))
+          sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/usr/local/lib/android/sdk"
+          ndk = os.path.join(sdk, "ndk", "28.2.13676358")
+          toolchain = os.path.join(ndk, "build", "cmake", "android.toolchain.cmake")
 
           env = dict(os.environ)
-          sdk = env.get("ANDROID_SDK_ROOT") or env.get("ANDROID_HOME") or "/usr/local/lib/android/sdk"
-          ndk = env.get("ANDROID_NDK_LATEST_HOME") or env.get("ANDROID_NDK_ROOT") or env.get("ANDROID_NDK_HOME") or ""
-          if not ndk and os.path.isdir(os.path.join(sdk, "ndk")):
-              ndks = sorted(os.listdir(os.path.join(sdk, "ndk")))
-              if ndks:
-                  ndk = os.path.join(sdk, "ndk", ndks[-1])
-
-          build_tools_dir = ""
-          bt_root = os.path.join(sdk, "build-tools")
-          if os.path.isdir(bt_root):
-              versions = sorted(
-                  os.listdir(bt_root),
-                  key=lambda v: [int(x) if x.isdigit() else x for x in re.split(r"[.-]", v)],
-              )
-              if versions:
-                  build_tools_dir = os.path.join(bt_root, versions[-1])
-
-          extra_paths = [
-              p
-              for p in [
-                  build_tools_dir,
-                  os.path.join(sdk, "cmdline-tools", "latest", "bin"),
-                  os.path.join(sdk, "platform-tools"),
-              ]
-              if p and os.path.isdir(p)
-          ]
           env["ANDROID_HOME"] = sdk
           env["ANDROID_SDK_ROOT"] = sdk
-          if ndk:
-              env["ANDROID_NDK_HOME"] = ndk
-              env["ANDROID_NDK_ROOT"] = ndk
-              env["ANDROID_NDK_LATEST_HOME"] = ndk
-          if extra_paths:
-              env["PATH"] = ":".join(extra_paths) + ":" + env.get("PATH", "")
+          env["ANDROID_NDK_HOME"] = ndk
+          env["ANDROID_NDK_ROOT"] = ndk
 
-          gh_env_file = tempfile.NamedTemporaryFile(delete=False, prefix="gh_env_").name
-          gh_path_file = tempfile.NamedTemporaryFile(delete=False, prefix="gh_path_").name
-          env["GITHUB_ENV"] = gh_env_file
-          env["GITHUB_PATH"] = gh_path_file
-
-          OPEN_EXPR = chr(36) + chr(123) * 2
-          CLOSE_EXPR = chr(125) * 2
-          EXPR_RE = re.compile(re.escape(OPEN_EXPR) + r"\s*([^}]+?)\s*" + re.escape(CLOSE_EXPR))
-
-          print(f"SDK: {sdk}")
-          print(f"NDK: {ndk}")
-          print(f"Build-Tools: {build_tools_dir}")
-
-          last_tail = []
-
-          def find_apks():
-              found = []
-              for root, dirs, files in os.walk("."):
-                  dirs[:] = [d for d in dirs if d not in (".git", "out-apk", "debug-logs")]
-                  for f in files:
-                      if f.endswith(".apk"):
-                          found.append(os.path.join(root, f))
-              return sorted(found)
-
-          def apply_github_env_updates():
-              if os.path.isfile(gh_env_file):
-                  lines = open(gh_env_file, "r", errors="replace").read().splitlines()
-                  i = 0
-                  while i < len(lines):
-                      line = lines[i]
-                      if "<<" in line:
-                          k, delim = line.split("<<", 1)
-                          val_lines = []
-                          i += 1
-                          while i < len(lines) and lines[i] != delim:
-                              val_lines.append(lines[i])
-                              i += 1
-                          env[k.strip()] = "\n".join(val_lines)
-                      elif "=" in line:
-                          k, v = line.split("=", 1)
-                          env[k.strip()] = v
-                      i += 1
-                  open(gh_env_file, "w").close()
-              if os.path.isfile(gh_path_file):
-                  paths = [p.strip() for p in open(gh_path_file, "r", errors="replace").read().splitlines() if p.strip()]
-                  if paths:
-                      env["PATH"] = ":".join(paths) + ":" + env.get("PATH", "")
-                  open(gh_path_file, "w").close()
-
-          def run_bash(script, label, cwd=None, extra_env=None):
-              global last_tail
-              print(f"\n=== STEP: {label} ===", flush=True)
-              run_env = dict(env)
-              if extra_env:
-                  for k, v in extra_env.items():
-                      run_env[str(k)] = str(v)
-              with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as tf:
-                  tf.write("set -eo pipefail\n")
-                  tf.write(script + "\n")
-                  script_path = tf.name
-              proc = subprocess.Popen(
-                  ["bash", script_path],
-                  cwd=cwd or os.getcwd(),
-                  env=run_env,
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.STDOUT,
-                  text=True,
-                  errors="replace",
-              )
-              tail = []
-              with open("debug-logs/build.log", "a", errors="replace") as logf:
-                  logf.write(f"\n=== STEP: {label} ===\n")
-                  for line in proc.stdout:
-                      sys.stdout.write(line)
-                      logf.write(line)
-                      tail.append(line.rstrip("\n"))
-                      if len(tail) > 40:
-                          tail.pop(0)
-              rc = proc.wait()
-              os.unlink(script_path)
-              apply_github_env_updates()
-              if rc != 0:
-                  last_tail = tail
-              return rc
-
-          def expand_exprs(text, step_env):
-              def repl(m):
-                  expr = m.group(1).strip()
-                  if expr == "github.workspace":
-                      return os.getcwd()
-                  if expr == "runner.temp":
-                      return "/tmp"
-                  if expr == "runner.os":
-                      return "Linux"
-                  if expr == "github.ref_name":
-                      return "main"
-                  if expr.startswith("env."):
-                      key = expr[4:]
-                      return str(step_env.get(key, env.get(key, "")))
-                  if expr in ("matrix.abi", "matrix.arch"):
-                      return "arm64-v8a"
-                  return m.group(0)
-              return EXPR_RE.sub(repl, text)
-
-          # --- PATH 1: Run official Android CI job from repo workflows if present ---
-          for wf_path in [".github/workflows/build.yml", ".github/workflows/release.yml"]:
-              if not os.path.isfile(wf_path):
-                  continue
-              wf = yaml.safe_load(open(wf_path, "r", errors="replace")) or {}
-              wf_env = wf.get("env") or {}
-              jobs = wf.get("jobs") or {}
-              for job_id, job in jobs.items():
-                  if not isinstance(job, dict):
-                      continue
-                  runs_on = str(job.get("runs-on", "")).lower()
-                  job_name = str(job.get("name", "")).lower()
-                  steps = job.get("steps") or []
-                  job_text = yaml.safe_dump(steps).lower()
-                  is_android = (
-                      "android" in job_id.lower()
-                      or "android" in job_name
-                      or "launcher/android/package.py" in job_text
-                      or "android.toolchain.cmake" in job_text
-                  )
-                  if not is_android or ("ubuntu" not in runs_on and "linux" not in runs_on):
-                      continue
-
-                  print(f"Found official Android CI job '{job_id}' in {wf_path}", flush=True)
-                  job_env = dict(env)
-                  for k, v in wf_env.items():
-                      job_env[str(k)] = expand_exprs(str(v), job_env)
-                  for k, v in (job.get("env") or {}).items():
-                      job_env[str(k)] = expand_exprs(str(v), job_env)
-                  env.update(job_env)
-
-                  for idx, step in enumerate(steps):
-                      if not isinstance(step, dict):
-                          continue
-                      sname = step.get("name") or f"{job_id} step {idx + 1}"
-                      if "uses" in step and "run" not in step:
-                          continue
-                      cmd = step.get("run")
-                      if not cmd:
-                          continue
-                      cond = str(step.get("if", ""))
-                      if "secrets." in cond or "secrets." in cmd:
-                          print(f"Skipping secret-dependent step: {sname}", flush=True)
-                          continue
-                      if any(w in sname.lower() for w in ("upload", "publish", "release")):
-                          if find_apks():
-                              continue
-                      step_env = dict(env)
-                      for k, v in (step.get("env") or {}).items():
-                          step_env[str(k)] = expand_exprs(str(v), step_env)
-                      cmd_expanded = expand_exprs(cmd, step_env)
-                      if OPEN_EXPR in cmd_expanded:
-                          cmd_expanded = EXPR_RE.sub("", cmd_expanded)
-                      rc = run_bash(
-                          cmd_expanded,
-                          f"{wf_path}:{job_id} - {sname}",
-                          cwd=step.get("working-directory"),
-                          extra_env=step_env,
-                      )
-                      if rc != 0:
-                          if find_apks():
+          extra_flags = []
+          readme_path = "launcher/android/README.md"
+          if os.path.isfile(readme_path):
+              lines = open(readme_path, encoding="utf-8", errors="replace").read().splitlines()
+              block = []
+              in_block = False
+              for line in lines:
+                  s = line.strip()
+                  if not in_block:
+                      if s.startswith("cmake -S . -B build-android"):
+                          in_block = True
+                          block.append(s.rstrip("\\").strip())
+                          if not s.endswith("\\"):
                               break
-                          print(f"Official job '{job_id}' stopped at '{sname}' (exit {rc}).", flush=True)
+                  else:
+                      block.append(s.rstrip("\\").strip())
+                      if not s.endswith("\\"):
                           break
-                  if find_apks():
-                      break
-              if find_apks():
-                  break
 
-          # --- PATH 2: Targeted Android CMake + package.py (never builds host slicer tests) ---
-          if not find_apks():
-              print("Running targeted Android build (skipping host slicer tests)...", flush=True)
-              readme_text = ""
-              if os.path.isfile("launcher/android/README.md"):
-                  readme_text = open("launcher/android/README.md", errors="replace").read()
+              if block:
+                  joined = " ".join(block).replace("${ANDROID_HOME}", sdk).replace("$ANDROID_HOME", sdk)
+                  print("Extracted README CMake block:", joined, flush=True)
+                  try:
+                      tokens = shlex.split(joined, comments=True)
+                  except ValueError:
+                      tokens = re.findall(r'-D[A-Za-z0-9_]+=[^\s"\'\\]+', joined)
 
-              api_level = 28
-              if os.path.isfile("launcher/android/AndroidManifest.xml"):
-                  m = re.search(r'minSdkVersion="(\d+)"', open("launcher/android/AndroidManifest.xml").read())
-                  if m and int(m.group(1)) > api_level:
-                      api_level = int(m.group(1))
-              for m in re.finditer(r"ANDROID_PLATFORM=android-(\d+)", readme_text):
-                  if int(m.group(1)) > api_level:
-                      api_level = int(m.group(1))
+                  i = 0
+                  while i < len(tokens):
+                      tok = tokens[i]
+                      if tok == "-D" and i + 1 < len(tokens):
+                          tok = "-D" + tokens[i + 1]
+                          i += 1
+                      i += 1
+                      if not tok.startswith("-D") or "=" not in tok:
+                          continue
+                      key, val = tok[2:].split("=", 1)
+                      if key in ("CMAKE_TOOLCHAIN_FILE", "ANDROID_ABI"):
+                          continue
+                      if key == "ANDROID_PLATFORM":
+                          m = re.search(r"(\d+)", val)
+                          if m and int(m.group(1)) < 30:
+                              tok = "-DANDROID_PLATFORM=android-30"
+                      if tok not in extra_flags:
+                          extra_flags.append(tok)
 
-              cm = open("CMakeLists.txt", errors="replace").read()
-              android_targets = []
-              for m in re.finditer(r"add_(?:library|executable|custom_target)\s*\(\s*([A-Za-z0-9_.-]+)(.*?)\)", cm, re.S):
-                  tname, tbody = m.group(1), m.group(2)
-                  if re.search(r"test|slice", tname, re.I):
-                      continue
-                  if "android_main.cpp" in tbody or "android_import.cpp" in tbody or "package.py" in tbody or "android" in tname.lower() or "apk" in tname.lower():
-                      if tname not in android_targets:
-                          android_targets.append(tname)
-              for m in re.finditer(r"--target\s+([A-Za-z0-9_.-]+)", readme_text):
-                  tname = m.group(1)
-                  if tname not in android_targets and not re.search(r"test|slice", tname, re.I):
-                      android_targets.append(tname)
+          keys = set(f[2:].split("=", 1)[0] for f in extra_flags)
+          if "ANDROID_PLATFORM" not in keys:
+              extra_flags.append("-DANDROID_PLATFORM=android-30")
+          if "CMAKE_BUILD_TYPE" not in keys:
+              extra_flags.append("-DCMAKE_BUILD_TYPE=Release")
 
-              extra_cmake = []
-              for m in re.finditer(r"(-D(?:ANDROID_STL|TPW_[A-Z0-9_]+)=[^\s\\\"]+)", readme_text):
-                  flag = m.group(1)
-                  if flag not in extra_cmake:
-                      extra_cmake.append(flag)
+          cfg_cmd = [
+              "cmake", "-S", ".", "-B", "build-android", "-G", "Ninja",
+              f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
+              "-DANDROID_ABI=arm64-v8a",
+              *extra_flags,
+          ]
+          print("Running:", " ".join(cfg_cmd), flush=True)
+          subprocess.check_call(cfg_cmd, env=env)
 
-              build_dir = "build-android-apk"
-              cfg_cmd = (
-                  f'cmake -S . -B {build_dir} -G Ninja '
-                  f'-DCMAKE_TOOLCHAIN_FILE="{ndk}/build/cmake/android.toolchain.cmake" '
-                  f'-DANDROID_ABI=arm64-v8a '
-                  f'-DANDROID_PLATFORM=android-{api_level} '
-                  f'-DCMAKE_BUILD_TYPE=Release '
-                  f'-DBUILD_TESTING=OFF '
-                  + " ".join(extra_cmake)
+          jobs = str(os.cpu_count() or 4)
+          subprocess.check_call(
+              ["cmake", "--build", "build-android", "--target", "tpw_launcher", "-j", jobs],
+              env=env,
+          )
+
+          targets = subprocess.check_output(
+              ["ninja", "-C", "build-android", "-t", "targets", "all"],
+              text=True,
+              env=env,
+          )
+          if re.search(r"^tpw_ffmpeg:", targets, re.M):
+              subprocess.check_call(
+                  ["cmake", "--build", "build-android", "--target", "tpw_ffmpeg", "-j", jobs],
+                  env=env,
               )
-              if run_bash(cfg_cmd, "CMake Configure Android") == 0:
-                  ninja_out = subprocess.check_output(
-                      ["ninja", "-C", build_dir, "-t", "targets", "all"], text=True, errors="replace"
-                  )
-                  all_t = {line.split(":", 1)[0].strip() for line in ninja_out.splitlines() if ":" in line}
-                  apk_t = sorted(
-                      t for t in all_t
-                      if re.search(r"(^|_)apk($|_)|android.*apk", t, re.I)
-                      and not re.search(r"test|slice", t, re.I)
-                  )
-                  chosen = apk_t or [t for t in android_targets if t in all_t]
-                  if not chosen:
-                      chosen = sorted(
-                          t for t in all_t
-                          if re.search(r"android|^tpw$|^main$", t, re.I)
-                          and not re.search(r"test|slice|host", t, re.I)
-                      )
-                  print(f"Selected Android target(s): {chosen}", flush=True)
-                  for t in chosen:
-                      if run_bash(f'cmake --build {build_dir} --target "{t}" -j"$(nproc)"', f"Build target {t}") != 0:
-                          break
-
-              if not find_apks() and os.path.isfile("launcher/android/package.py"):
-                  pkg_cmd = ""
-                  m = re.search(r"^\s*(python3?\s+[^\n]*package\.py[^\n]*)$", readme_text, re.M)
-                  if m:
-                      pkg_cmd = m.group(1).strip()
-                  if pkg_cmd:
-                      run_bash(pkg_cmd, "Run package.py from README")
-                  if not find_apks():
-                      run_bash(
-                          f"python3 launcher/android/package.py --build-dir {build_dir} || "
-                          f"python3 launcher/android/package.py {build_dir} || "
-                          "python3 launcher/android/package.py",
-                          "Run package.py",
-                      )
-
-          apks = find_apks()
-          if not apks:
-              print("\n================ ACTUAL ERROR SUMMARY ================")
-              for line in last_tail[-30:]:
-                  print(line)
-              if os.path.isfile("launcher/android/README.md"):
-                  print("\n--- README BUILD COMMANDS ---")
-                  for line in open("launcher/android/README.md", errors="replace"):
-                      if re.search(r"cmake|package\.py|apk|ndk|sdk|ninja|target", line, re.I):
-                          print(line.rstrip())
-              print("======================================================")
-              sys.exit(1)
-
-          apksigner = shutil.which("apksigner", path=env["PATH"])
-          zipalign = shutil.which("zipalign", path=env["PATH"])
-          keystore = "/tmp/debug.keystore"
-
-          for apk in apks:
-              dst = os.path.join("out-apk", os.path.basename(apk))
-              shutil.copy2(apk, dst)
-              if apksigner:
-                  ver = subprocess.run([apksigner, "verify", dst], env=env, capture_output=True)
-                  if ver.returncode != 0:
-                      print(f"Signing {dst} with debug key for Android install...", flush=True)
-                      if not os.path.isfile(keystore):
-                          subprocess.check_call(
-                              [
-                                  "keytool", "-genkeypair", "-v",
-                                  "-keystore", keystore,
-                                  "-storepass", "android",
-                                  "-alias", "androiddebugkey",
-                                  "-keypass", "android",
-                                  "-keyalg", "RSA", "-keysize", "2048",
-                                  "-validity", "10000",
-                                  "-dname", "CN=Android Debug,O=Android,C=US",
-                              ],
-                              env=env,
-                          )
-                      if zipalign:
-                          aligned = dst + ".aligned.apk"
-                          subprocess.check_call([zipalign, "-p", "-f", "4", dst, aligned], env=env)
-                          os.replace(aligned, dst)
-                      subprocess.check_call(
-                          [
-                              apksigner, "sign",
-                              "--ks", keystore,
-                              "--ks-pass", "pass:android",
-                              "--key-pass", "pass:android",
-                              "--ks-key-alias", "androiddebugkey",
-                              dst,
-                          ],
-                          env=env,
-                      )
-              print(f"READY APK: {dst} ({os.path.getsize(dst):,} bytes)", flush=True)
           PYEOF
+
+      - name: Package and Verify Android APK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT="$SDK/build-tools/36.0.0"
+          export ANDROID_HOME="$SDK"
+          export ANDROID_SDK_ROOT="$SDK"
+          export PATH="$BT:$PATH"
+
+          mkdir -p out-apk "$HOME/.android"
+          OUT_APK="out-apk/stp-tpw-arm64-v8a.apk"
+
+          python3 launcher/android/package.py \
+            --build-dir build-android \
+            --android-jar "$SDK/platforms/android-36/android.jar" \
+            --build-tools-dir "$BT" \
+            --output-apk "$OUT_APK"
+
+          test -s "$OUT_APK"
+
+          if ! "$BT/apksigner" verify "$OUT_APK" >/dev/null 2>&1; then
+            echo "APK was unsigned; aligning and signing with a local debug key..."
+            KEYSTORE="/tmp/debug.keystore"
+            rm -f "$KEYSTORE"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            "$BT/zipalign" -P 16 -f 4 "$OUT_APK" "${OUT_APK}.aligned" || \
+              "$BT/zipalign" -p -f 4 "$OUT_APK" "${OUT_APK}.aligned"
+            mv "${OUT_APK}.aligned" "$OUT_APK"
+            "$BT/apksigner" sign \
+              --ks "$KEYSTORE" \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              "$OUT_APK"
+          fi
+
+          "$BT/apksigner" verify --print-certs "$OUT_APK"
+          unzip -l "$OUT_APK" | grep -q "lib/arm64-v8a/"
+          sha256sum "$OUT_APK" | tee "${OUT_APK}.sha256"
+          ls -lh "$OUT_APK"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: tpw-port-android-apk
-          path: out-apk/*.apk
-
-      - name: Upload Debug Logs on Failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-debug-logs
-          path: debug-logs/
+          path: out-apk/stp-tpw-arm64-v8a.apk
+          if-no-files-found: error
